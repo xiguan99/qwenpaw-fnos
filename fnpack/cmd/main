@@ -15,6 +15,10 @@ else
 fi
 RUN_USER="${wizard_run_user:-root}"
 DATA_DIR="${DATA_LIBRARY_PATH}/data"
+# 依赖状态根：显式指向 DATA（应用用户的 passwd home 可能不存在，否则启动即 DEPENDENCY_STATE_ROOT_UNAVAILABLE）
+export QWENPAW_DEPENDENCY_STATE_DIR="${DATA_DIR}/.dependency-state"
+mkdir -p "${DATA_DIR}/.dependency-state" 2>/dev/null || true
+chown "${RUN_USER}" "${DATA_DIR}/.dependency-state" 2>/dev/null || true
 
 VENV="${TRIM_PKGVAR}/venv"
 WHEEL_DIR="${APP_DIR}/wheels"

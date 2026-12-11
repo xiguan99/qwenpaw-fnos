@@ -737,6 +737,11 @@ PYPI_JSON_CHAIN = ["https://mirrors.tuna.tsinghua.edu.cn/pypi/web/json/{pkg}",
 PYPI_SIMPLE_CHAIN = ["https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
                      "https://mirrors.aliyun.com/pypi/simple",
                      "https://pypi.org/simple"]
+# 项目更新通道（GitHub releases/latest）取数链：官方优先、镜像兜底。
+# 实测 2026-11-23 本机：api.github.com 直连 0.7s、经 gh-proxy.com 3.3s，故官方在前；
+# 但本机对 github 的直连偶发挂死（历史实测 https 直连 443 会挂），挂死时由镜像接住，
+# 每站各自 8s 超时，最坏 16s 内必定返回，不再出现「检查更新卡住/静默失败」。
+GITHUB_API_CHAIN = ["https://api.github.com", "https://gh-proxy.com/https://api.github.com"]
 PIP_TIMEOUT = 900  # pip 子进程上限（官方小补丁 wheel 一般几十 MB）
 
 PANEL_PREFIX = ("/assets/", "/icons/", "/fonts/")
@@ -784,7 +789,7 @@ class ShellRuntime:
         self.skill_timer = None
 
     # ---------- 面板模式：对本体壳的取数/转发 ----------
-    def _http_json(self, url, method="GET", body=None, timeout=5):
+    def _http_json(self, url, method="GET", body=None, timeout=5, headers_extra=None):
         u = urlparse(url)
         try:
             if u.scheme == "https":
@@ -795,6 +800,9 @@ class ShellRuntime:
             tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GITHUB_PAT_PUSH") or os.environ.get("DSH_SECRET_GITHUB_PAT_PUSH")
             if u.hostname == "api.github.com" and tok:
                 headers["Authorization"] = "Bearer " + tok
+            if headers_extra:
+                # 走镜像时官方那条 Authorization 不会自动带上，这里显式补（镜像原样转发给 GitHub）
+                headers.update(headers_extra)
             path = u.path + (("?" + u.query) if u.query else "")
             data = json.dumps(body).encode("utf-8") if body is not None else None
             if data is not None:
@@ -851,6 +859,13 @@ class ShellRuntime:
     def official_check(self, handler):
         self.json_out(handler, 200, {"ok": True, **self._channel_official()})
 
+    def _github_auth_extra(self, base):
+        """走镜像时官方那条 Authorization 不会自动带上，这里补上（镜像原样转发给 GitHub）。"""
+        if "api.github.com" in base:
+            return None
+        tok = os.environ.get("GITHUB_TOKEN") or os.environ.get("GITHUB_PAT_PUSH") or os.environ.get("DSH_SECRET_GITHUB_PAT_PUSH")
+        return {"Authorization": "Bearer " + tok} if tok else None
+
     def _channel_github(self, repo, cur=None):
         if not cur:
             cur = os.environ.get("TRIM_APPVER")  # fnOS 注入（生产主路径）；测试/开发回退 VERSION 文件
@@ -862,11 +877,23 @@ class ShellRuntime:
                 pass
         if not repo:
             return {"ok": False, "error": "no_repo_configured", "current": cur}
-        latest = self._http_json("https://api.github.com/repos/%s/releases/latest" % repo, timeout=8)
+        latest = None
+        via = None
+        tried = []
+        for base in GITHUB_API_CHAIN:
+            j = self._http_json("%s/repos/%s/releases/latest" % (base, repo), timeout=8,
+                                headers_extra=self._github_auth_extra(base))
+            tag = str((j or {}).get("tag_name") or "").strip()
+            if j and tag:
+                latest, via = j, base
+                break
+            tried.append("%s=%s" % (base, "无响应" if j is None else "无 tag_name"))
         if latest is None:
-            return {"ok": False, "error": "github_unreachable", "current": cur}
+            # 两站都没通：把试过哪些站带出去，前端「检查更新失败」时能看到原因，不再静默
+            return {"ok": False, "error": "github_unreachable", "current": cur, "tried": tried}
         latest_tag = str(latest.get("tag_name") or "").lstrip("v")
         return {"ok": True, "current": cur,
+               "via": via,
                "latest": latest_tag or None,
                "has_update": _is_newer(latest_tag, cur),
                "url": latest.get("html_url"),
